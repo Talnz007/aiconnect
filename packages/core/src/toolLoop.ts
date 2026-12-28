@@ -28,7 +28,8 @@ import { withUniqueCallIds } from './callIds.ts';
 import { eitherSignal } from './eitherSignal.ts';
 import { GuardStop } from './guards/chatGuard.ts';
 import type { ChatGuard } from './guards/chatGuard.ts';
-import type { AnswerStop } from './guards/policy.ts';
+import type { AnswerStop, AnswerVerdict, QuestionStop } from './guards/policy.ts';
+import { warnGuardStop } from './guardWarning.ts';
 import { withLastStepInstructions } from './lastStep.ts';
 import { answerCallArguments, isArgumentObject } from './toolArguments.ts';
 import { toolError } from './toolError.ts';
@@ -88,12 +89,14 @@ export interface ConversationOptions extends ConversationHooks {
   conversationId?: string;
 }
 
+type StreamStop = Extract<AnswerVerdict, { ok: false }>;
+
 // The answer's text as it streams, checked with everything streamed before it in the question.
 export interface StreamWatch {
   onText: (delta: string) => void;
   // A tool call the page is shown: the text after it opens a paragraph of its own.
   toolCalled: () => void;
-  stopped: () => AnswerStop | null;
+  stopped: () => StreamStop | null;
 }
 
 export interface ConversationRun {
@@ -108,6 +111,11 @@ export interface ConversationRun {
   turnedDown: Map<string, string>;
 }
 
+function guardStop(stage: 'question' | 'answer', reason: QuestionStop | AnswerStop, detail?: string): GuardStop {
+  warnGuardStop({ stage, reason, detail });
+  return new GuardStop(stage, reason);
+}
+
 // The text is joined as the page joins it, with `answerPiece` and the same tool calls. Read end to end, a
 // step that ended on an address ran into the next one's first word, as `https://shop.example` and `Here`
 // read as the host `shop.examplehere`, and stopped an answer the guard allows. The answer has a guard of its
@@ -117,7 +125,7 @@ function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut:
   const answer = guard.answerStream();
   let streamed = '';
   let opensStep = false;
-  let stop: AnswerStop | null = null;
+  let stop: StreamStop | null = null;
   return {
     onText: (delta) => {
       if (stop) {
@@ -128,7 +136,7 @@ function watchStream(guard: ChatGuard, onText: ConversationHooks['onText'], cut:
       opensStep = false;
       const verdict = answer.add(piece);
       if (!verdict.ok) {
-        stop = verdict.reason;
+        stop = verdict;
         cut();
         return;
       }
@@ -157,7 +165,7 @@ function startRun(options: ConversationOptions): ConversationRun {
   const question = options.messages.findLast((message) => message.role === 'user');
   const verdict = question ? guard.checkQuestion(question.content) : { ok: true as const };
   if (!verdict.ok) {
-    throw new GuardStop('question', verdict.reason);
+    throw guardStop('question', verdict.reason);
   }
   const cut = new AbortController();
   const signal = eitherSignal(options.signal, cut.signal);
@@ -191,16 +199,16 @@ async function askModel(run: ConversationRun, tools?: ToolDefinition[], outOfSte
     });
   } catch (error) {
     const stop = watch?.stopped();
-    throw stop ? new GuardStop('answer', stop) : error;
+    throw stop ? guardStop('answer', stop.reason, stop.detail) : error;
   }
   const stop = watch?.stopped();
   if (stop) {
-    throw new GuardStop('answer', stop);
+    throw guardStop('answer', stop.reason, stop.detail);
   }
   // A provider that answers in one piece streams nothing, so the whole answer is checked as well.
   const verdict = options.guard?.checkAnswer(response.message.content);
   if (verdict && !verdict.ok) {
-    throw new GuardStop('answer', verdict.reason);
+    throw guardStop('answer', verdict.reason, verdict.detail);
   }
   // Read against the messages the request carried, which a session that wraps this one reads too: ids it already gave,
   // as the chat's record of the run does (runRecord.ts of the React package), stay as they come.
